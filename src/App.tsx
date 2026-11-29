@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   PageTab,
   PlatformFilter,
@@ -7,11 +7,20 @@ import {
   VideoData,
   FormatOption,
   DownloadHistoryItem,
+  SavedDownloadItem,
+  ActiveDownloadTask,
 } from './types.ts';
+import {
+  clearAllDownloadsFromDb,
+  deleteDownloadFromDb,
+  getAllDownloadsFromDb,
+  saveDownloadToDb,
+} from './utils/downloadsDb.ts';
 import { Navbar } from './components/Navbar.tsx';
 import { HeroInput } from './components/HeroInput.tsx';
 import { VideoResult } from './components/VideoResult.tsx';
 import { DownloadHistory } from './components/DownloadHistory.tsx';
+import { DownloadsPage } from './components/DownloadsPage.tsx';
 import { HowToUsePage } from './components/HowToUsePage.tsx';
 import { FaqPage } from './components/FaqPage.tsx';
 import { PrivacyPolicyPage } from './components/PrivacyPolicyPage.tsx';
@@ -53,9 +62,12 @@ export default function App() {
   const [currentVideo, setCurrentVideo] = useState<VideoData | null>(null);
   const [sampleVideos, setSampleVideos] = useState<VideoData[]>([]);
   const [history, setHistory] = useState<DownloadHistoryItem[]>([]);
+  const [savedDownloads, setSavedDownloads] = useState<SavedDownloadItem[]>([]);
+  const [activeTasks, setActiveTasks] = useState<ActiveDownloadTask[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Initialize theme and load history from localStorage
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+
   useEffect(() => {
     const savedTheme = (localStorage.getItem(STORAGE_KEY_THEME) as ThemeMode) || 'dark';
     setTheme(savedTheme);
@@ -73,6 +85,10 @@ export default function App() {
     } catch (e) {
       console.warn('Failed to parse history:', e);
     }
+
+    getAllDownloadsFromDb()
+      .then((items) => setSavedDownloads(items))
+      .catch((err) => console.warn('Failed to load in-app downloads:', err));
 
     fetch('/api/samples')
       .then((res) => res.json())
@@ -186,16 +202,404 @@ export default function App() {
     }, 100);
   };
 
+  // Core In-App Download Engine (downloads stream directly into app IndexedDB, never opens Chrome)
+  const startInAppDownload = async (params: {
+    downloadUrl: string;
+    videoId: string;
+    platform: PlatformType;
+    title: string;
+    authorName: string;
+    authorUsername: string;
+    thumbnail: string;
+    formatType: 'video' | 'audio' | 'cover';
+    formatLabel: string;
+    filename: string;
+    originalUrl: string;
+  }) => {
+    const taskId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const controller = new AbortController();
+    abortControllersRef.current.set(taskId, controller);
+
+    const newTask: ActiveDownloadTask = {
+      id: taskId,
+      videoId: params.videoId,
+      platform: params.platform,
+      title: params.title,
+      authorName: params.authorName,
+      authorUsername: params.authorUsername,
+      thumbnail: params.thumbnail,
+      formatType: params.formatType,
+      formatLabel: params.formatLabel,
+      filename: params.filename,
+      originalUrl: params.originalUrl,
+      status: 'preparing',
+      loadedBytes: 0,
+      totalBytes: 0,
+      progress: -1,
+    };
+
+    setActiveTasks((prev) => [newTask, ...prev]);
+
+    // Update quick history metadata
+    const historyItem: DownloadHistoryItem = {
+      id: taskId,
+      videoId: params.videoId,
+      platform: params.platform,
+      title: params.title,
+      authorName: params.authorName,
+      authorUsername: params.authorUsername,
+      thumbnail: params.thumbnail,
+      formatType: params.formatType,
+      formatLabel: params.formatLabel,
+      downloadUrl: params.downloadUrl,
+      filename: params.filename,
+      originalUrl: params.originalUrl,
+      timestamp: Date.now(),
+    };
+    setHistory((prev) => {
+      const updated = [
+        historyItem,
+        ...prev.filter((h) => !(h.videoId === params.videoId && h.formatLabel === params.formatLabel)),
+      ];
+      try {
+        localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(updated));
+      } catch {
+        // ignore storage quota
+      }
+      return updated;
+    });
+
+    // Switch directly to dedicated Downloads page so user sees live progress inside the app
+    setActiveTab('downloads');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    addToast(`Downloading inside app: ${params.filename}`, 'info');
+
+    try {
+      let effectiveDownloadUrl = params.downloadUrl;
+      let knownTotalBytes = 0;
+      let supportsRanges = false;
+
+      const fallbackMime =
+        params.formatType === 'audio'
+          ? 'audio/mpeg'
+          : params.formatType === 'cover'
+          ? 'image/jpeg'
+          : 'video/mp4';
+
+      const readErrorMessage = async (res: Response): Promise<string> => {
+        let errText = `Server returned HTTP ${res.status}`;
+        try {
+          const raw = await res.text();
+          if (raw) {
+            try {
+              const j = JSON.parse(raw);
+              if (j?.error) errText = j.error;
+            } catch {
+              if (raw.length < 180 && !raw.startsWith('<')) errText = raw;
+            }
+          }
+        } catch {
+          // ignore
+        }
+        return errText;
+      };
+
+      // Step 1: Fast short-polling preparation (never hits proxy idle timeouts, supports 5-min movie conversions)
+      const keyMatch = params.downloadUrl.match(/[?&]key=([^&]+)/);
+      if (keyMatch && keyMatch[1]) {
+        const pollDeadline = Date.now() + 310000;
+        while (true) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          if (Date.now() > pollDeadline) {
+            throw new Error('Video preparation timed out. Please try 480p or 360p quality.');
+          }
+
+          const pollUrl =
+            `/api/prepare-status?key=${keyMatch[1]}` +
+            `&fallbackUrl=${encodeURIComponent(params.originalUrl)}` +
+            `&formatType=${encodeURIComponent(params.formatType)}` +
+            `&formatLabel=${encodeURIComponent(params.formatLabel)}`;
+
+          const prepRes = await fetch(pollUrl, { signal: controller.signal });
+          if (!prepRes.ok) {
+            throw new Error(await readErrorMessage(prepRes));
+          }
+          const prepData = await prepRes.json();
+
+          if (prepData.key && prepData.key !== decodeURIComponent(keyMatch[1])) {
+            effectiveDownloadUrl = `/api/download?key=${encodeURIComponent(prepData.key)}`;
+          }
+
+          if (prepData.status === 'error') {
+            throw new Error(prepData.error || 'Failed to prepare video stream.');
+          }
+
+          if (prepData.status === 'ready') {
+            knownTotalBytes = Number(prepData.totalBytes) || 0;
+            supportsRanges = Boolean(prepData.acceptRanges);
+            break;
+          }
+
+          const pct = typeof prepData.progress === 'number' ? prepData.progress : 5;
+          setActiveTasks((prev) =>
+            prev.map((t) =>
+              t.id === taskId ? { ...t, status: 'preparing', progress: pct } : t
+            )
+          );
+
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 1400);
+            controller.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(new DOMException('Aborted', 'AbortError'));
+              },
+              { once: true }
+            );
+          });
+        }
+      }
+
+      // Step 2: Stream download inside app (using 4MB Range chunks for large videos/dramas/movies to bypass proxy size/time caps)
+      const CHUNK_SIZE = 4 * 1024 * 1024;
+      let blob: Blob;
+      let mimeType = fallbackMime;
+
+      if (supportsRanges && knownTotalBytes > CHUNK_SIZE) {
+        setActiveTasks((prev) =>
+          prev.map((t) =>
+            t.id === taskId
+              ? { ...t, status: 'downloading', totalBytes: knownTotalBytes, progress: 0 }
+              : t
+          )
+        );
+
+        const chunks: BlobPart[] = [];
+        let offset = 0;
+        let lastUiUpdate = 0;
+
+        while (offset < knownTotalBytes) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          const end = Math.min(offset + CHUNK_SIZE - 1, knownTotalBytes - 1);
+
+          let chunkRes: Response | null = null;
+          let lastChunkErr: Error | null = null;
+          for (let retry = 0; retry < 3; retry++) {
+            try {
+              const r = await fetch(effectiveDownloadUrl, {
+                headers: { Range: `bytes=${offset}-${end}` },
+                signal: controller.signal,
+              });
+              if (r.ok || r.status === 206) {
+                chunkRes = r;
+                break;
+              }
+              lastChunkErr = new Error(await readErrorMessage(r));
+            } catch (e: any) {
+              if (e?.name === 'AbortError') throw e;
+              lastChunkErr = e;
+            }
+            await new Promise((res) => setTimeout(res, 1000 * (retry + 1)));
+          }
+
+          if (!chunkRes) {
+            throw lastChunkErr || new Error('Chunk download failed. Please retry.');
+          }
+
+          if (offset === 0) {
+            mimeType = chunkRes.headers.get('content-type') || fallbackMime;
+          }
+
+          // If upstream ignored Range and sent full 200 stream, consume the single stream cleanly
+          if (offset === 0 && chunkRes.status === 200) {
+            if (chunkRes.body) {
+              const reader = chunkRes.body.getReader();
+              let loaded = 0;
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                  chunks.push(value);
+                  loaded += value.byteLength;
+                  const now = Date.now();
+                  if (now - lastUiUpdate > 120) {
+                    lastUiUpdate = now;
+                    const pct = Math.min(99, Math.round((loaded / knownTotalBytes) * 100));
+                    setActiveTasks((prev) =>
+                      prev.map((t) =>
+                        t.id === taskId ? { ...t, loadedBytes: loaded, progress: pct } : t
+                      )
+                    );
+                  }
+                }
+              }
+            } else {
+              chunks.push(await chunkRes.blob());
+            }
+            break;
+          }
+
+          if (chunkRes.body) {
+            const reader = chunkRes.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                chunks.push(value);
+                offset += value.byteLength;
+                const now = Date.now();
+                if (now - lastUiUpdate > 120) {
+                  lastUiUpdate = now;
+                  const pct = Math.min(99, Math.round((offset / knownTotalBytes) * 100));
+                  setActiveTasks((prev) =>
+                    prev.map((t) =>
+                      t.id === taskId ? { ...t, loadedBytes: offset, progress: pct } : t
+                    )
+                  );
+                }
+              }
+            }
+          } else {
+            const buf = await chunkRes.arrayBuffer();
+            chunks.push(buf);
+            offset += buf.byteLength;
+          }
+        }
+
+        blob = new Blob(chunks, { type: mimeType });
+        chunks.length = 0;
+      } else {
+        const response = await fetch(effectiveDownloadUrl, {
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          throw new Error(await readErrorMessage(response));
+        }
+
+        const contentLengthHeader = response.headers.get('content-length');
+        const totalBytes =
+          (contentLengthHeader ? parseInt(contentLengthHeader, 10) || 0 : 0) || knownTotalBytes;
+        mimeType = response.headers.get('content-type') || fallbackMime;
+
+        setActiveTasks((prev) =>
+          prev.map((t) =>
+            t.id === taskId
+              ? {
+                  ...t,
+                  status: 'downloading',
+                  totalBytes,
+                  progress: totalBytes > 0 ? 0 : -1,
+                }
+              : t
+          )
+        );
+
+        if (response.body) {
+          const reader = response.body.getReader();
+          const chunks: BlobPart[] = [];
+          let loaded = 0;
+          let lastUiUpdate = 0;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              loaded += value.byteLength;
+              const now = Date.now();
+              if (now - lastUiUpdate > 120) {
+                lastUiUpdate = now;
+                const pct = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1;
+                setActiveTasks((prev) =>
+                  prev.map((t) =>
+                    t.id === taskId ? { ...t, loadedBytes: loaded, progress: pct } : t
+                  )
+                );
+              }
+            }
+          }
+          blob = new Blob(chunks, { type: mimeType });
+          chunks.length = 0;
+        } else {
+          blob = await response.blob();
+        }
+      }
+
+      const savedItem: SavedDownloadItem = {
+        id: taskId,
+        videoId: params.videoId,
+        platform: params.platform,
+        title: params.title,
+        authorName: params.authorName,
+        authorUsername: params.authorUsername,
+        thumbnail: params.thumbnail,
+        formatType: params.formatType,
+        formatLabel: params.formatLabel,
+        mimeType: blob.type || mimeType,
+        fileSize: blob.size,
+        filename: params.filename,
+        originalUrl: params.originalUrl,
+        createdAt: Date.now(),
+      };
+
+      try {
+        await saveDownloadToDb(savedItem, blob);
+        setSavedDownloads((prev) => [
+          savedItem,
+          ...prev.filter(
+            (item) => !(item.videoId === savedItem.videoId && item.formatLabel === savedItem.formatLabel)
+          ),
+        ]);
+        setActiveTasks((prev) => prev.filter((t) => t.id !== taskId));
+        addToast(`Saved inside app: ${params.filename}`, 'success');
+      } catch (storageErr: any) {
+        // If giant movie/drama exceeds browser IndexedDB quota, export local in-memory blob to device storage cleanly
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = params.filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 3000);
+        setActiveTasks((prev) => prev.filter((t) => t.id !== taskId));
+        addToast(
+          `Downloaded! File too large for in-app storage, saved directly to Phone Files: ${params.filename}`,
+          'success'
+        );
+        console.warn('IndexedDB quota fallback:', storageErr);
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        setActiveTasks((prev) => prev.filter((t) => t.id !== taskId));
+        addToast('Download cancelled.', 'info');
+      } else {
+        const message = err?.message || 'Download failed.';
+        setActiveTasks((prev) =>
+          prev.map((t) => (t.id === taskId ? { ...t, status: 'error', error: message } : t))
+        );
+        addToast(message, 'error');
+      }
+    } finally {
+      abortControllersRef.current.delete(taskId);
+    }
+  };
+
   const handleDownload = (fmt: FormatOption) => {
     if (!currentVideo) return;
-
     if (!currentVideo.downloadPermitted) {
       addToast('Download is disabled by the creator for this video.', 'error');
       return;
     }
 
-    const historyItem: DownloadHistoryItem = {
-      id: Date.now().toString(),
+    startInAppDownload({
+      downloadUrl: fmt.url,
       videoId: currentVideo.id,
       platform: currentVideo.platform,
       title: currentVideo.title,
@@ -204,46 +608,64 @@ export default function App() {
       thumbnail: currentVideo.thumbnail,
       formatType: fmt.type,
       formatLabel: fmt.quality,
-      downloadUrl: fmt.url,
       filename: fmt.filename,
       originalUrl: currentVideo.canonicalUrl || currentVideo.originalUrl,
-      timestamp: Date.now(),
-    };
-
-    const updatedHistory = [
-      historyItem,
-      ...history.filter((h) => !(h.videoId === currentVideo.id && h.formatLabel === fmt.quality)),
-    ];
-    setHistory(updatedHistory);
-    try {
-      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(updatedHistory));
-    } catch (e) {
-      console.warn('Storage error:', e);
-    }
-
-    const link = document.createElement('a');
-    link.href = fmt.url;
-    link.setAttribute('download', fmt.filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    addToast(
-      currentVideo.platform === 'youtube' && fmt.type !== 'cover'
-        ? `Preparing & downloading: ${fmt.filename}`
-        : `Download started: ${fmt.filename}`,
-      'success'
-    );
+    });
   };
 
   const handleReDownload = (item: DownloadHistoryItem) => {
-    const link = document.createElement('a');
-    link.href = item.downloadUrl;
-    link.setAttribute('download', item.filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    addToast(`Re-downloading: ${item.filename}`, 'success');
+    const existing = savedDownloads.find(
+      (s) => s.videoId === item.videoId && s.formatLabel === item.formatLabel
+    );
+    if (existing) {
+      setActiveTab('downloads');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      addToast('Already saved in My Downloads!', 'info');
+      return;
+    }
+
+    startInAppDownload({
+      downloadUrl: item.downloadUrl,
+      videoId: item.videoId,
+      platform: item.platform || 'tiktok',
+      title: item.title,
+      authorName: item.authorName,
+      authorUsername: item.authorUsername,
+      thumbnail: item.thumbnail,
+      formatType: item.formatType,
+      formatLabel: item.formatLabel,
+      filename: item.filename,
+      originalUrl: item.originalUrl,
+    });
+  };
+
+  const handleCancelTask = (taskId: string) => {
+    const ctrl = abortControllersRef.current.get(taskId);
+    if (ctrl) ctrl.abort();
+  };
+
+  const handleDismissTask = (taskId: string) => {
+    setActiveTasks((prev) => prev.filter((t) => t.id !== taskId));
+  };
+
+  const handleDeleteSavedDownload = async (id: string) => {
+    try {
+      await deleteDownloadFromDb(id);
+      setSavedDownloads((prev) => prev.filter((item) => item.id !== id));
+      addToast('Removed from in-app downloads.', 'info');
+    } catch {
+      addToast('Failed to delete saved download.', 'error');
+    }
+  };
+
+  const handleClearAllSavedDownloads = async () => {
+    try {
+      await clearAllDownloadsFromDb();
+      setSavedDownloads([]);
+      addToast('All in-app downloads cleared.', 'info');
+    } catch {
+      addToast('Failed to clear downloads.', 'error');
+    }
   };
 
   const handleRemoveHistoryItem = (id: string) => {
@@ -298,6 +720,8 @@ export default function App() {
     }
   };
 
+  const activeRunningCount = activeTasks.filter((t) => t.status !== 'error').length;
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-[#0b0f19] dark:text-slate-100 selection:bg-purple-600/30 selection:text-purple-900 dark:selection:text-purple-200 transition-colors">
       {/* Toast Notifications */}
@@ -310,6 +734,8 @@ export default function App() {
         theme={theme}
         onToggleTheme={handleToggleTheme}
         onShareApp={handleShareApp}
+        downloadsCount={savedDownloads.length}
+        activeDownloadsCount={activeRunningCount}
       />
 
       {/* Main Content Area */}
@@ -340,6 +766,12 @@ export default function App() {
                   onDownload={handleDownload}
                   onCopyLink={handleCopyLink}
                   onShare={(vid) => handleCopyLink(vid.canonicalUrl || vid.originalUrl)}
+                  activeTasks={activeTasks}
+                  savedItems={savedDownloads}
+                  onOpenDownloads={() => {
+                    setActiveTab('downloads');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
                 />
               )}
             </div>
@@ -366,7 +798,7 @@ export default function App() {
                   </span>
                 </h2>
                 <p className="text-slate-600 dark:text-slate-400 text-sm">
-                  One clean tool for TikTok, YouTube, Instagram, and Facebook — built for fast HD downloads and creator respect.
+                  Download videos directly inside the app from TikTok, YouTube, Instagram, and Facebook with your own offline library.
                 </p>
               </div>
 
@@ -375,9 +807,9 @@ export default function App() {
                   <div className="w-10 h-10 rounded-xl bg-purple-100 text-purple-600 dark:bg-purple-600/20 dark:text-purple-400 flex items-center justify-center group-hover:scale-110 transition-transform">
                     <Zap className="w-5 h-5" />
                   </div>
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white">Full HD Quality</h3>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">In-App Downloads</h3>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    Download up to 1080p MP4 videos from TikTok, YouTube, Instagram Reels, and Facebook Watch.
+                    Videos download directly inside the app with live progress — no external browser tabs required.
                   </p>
                 </div>
 
@@ -387,7 +819,7 @@ export default function App() {
                   </div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">MP3 Audio Extraction</h3>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    Save crisp MP3 audio tracks from YouTube videos and TikTok clips directly to your device.
+                    Save crisp MP3 audio tracks from YouTube videos and TikTok clips into your app library.
                   </p>
                 </div>
 
@@ -405,9 +837,9 @@ export default function App() {
                   <div className="w-10 h-10 rounded-xl bg-indigo-100 text-indigo-600 dark:bg-indigo-600/20 dark:text-indigo-400 flex items-center justify-center group-hover:scale-110 transition-transform">
                     <Lock className="w-5 h-5" />
                   </div>
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white">100% Private & Local</h3>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">Offline Player Page</h3>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    No sign-up or social account login needed. Your download history stays locally on your device.
+                    Watch your saved videos anytime on the dedicated My Downloads page inside the app.
                   </p>
                 </div>
               </div>
@@ -418,28 +850,44 @@ export default function App() {
               <div className="p-8 sm:p-10 rounded-3xl bg-gradient-to-r from-purple-50 via-white to-blue-50 dark:from-purple-950/40 dark:via-[#111827] dark:to-blue-950/40 border border-slate-200 dark:border-slate-800 flex flex-col md:flex-row items-center justify-between gap-6 shadow-sm dark:shadow-none">
                 <div className="space-y-2 text-center md:text-left">
                   <span className="text-xs font-semibold uppercase tracking-wider text-purple-600 dark:text-purple-400">
-                    Simple 4-Step Process
+                    Dedicated Offline Library
                   </span>
                   <h3 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
-                    Need help saving videos to iPhone or Android?
+                    View and play your downloaded videos inside the app
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 max-w-md">
-                    Check out our illustrated guide for copying links from TikTok, YouTube, Instagram, and Facebook and saving them to your gallery.
+                    All downloaded videos, MP3s, and covers stay organized on the My Downloads page for instant offline playback.
                   </p>
                 </div>
                 <button
                   onClick={() => {
-                    setActiveTab('how-to-use');
+                    setActiveTab('downloads');
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
                   className="px-5 py-3 rounded-xl font-semibold text-xs sm:text-sm text-white bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-700 flex items-center gap-2 shrink-0 transition-colors"
                 >
-                  <span>View How to Use Guide</span>
+                  <span>Open My Downloads ({savedDownloads.length})</span>
                   <ArrowRight className="w-4 h-4 text-purple-400" />
                 </button>
               </div>
             </section>
           </div>
+        )}
+
+        {activeTab === 'downloads' && (
+          <DownloadsPage
+            savedItems={savedDownloads}
+            activeTasks={activeTasks}
+            onCancelTask={handleCancelTask}
+            onDismissTask={handleDismissTask}
+            onDeleteSaved={handleDeleteSavedDownload}
+            onClearAll={handleClearAllSavedDownloads}
+            onGoHome={() => {
+              setActiveTab('home');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onToast={addToast}
+          />
         )}
 
         {activeTab === 'how-to-use' && <HowToUsePage onGoHome={() => setActiveTab('home')} />}

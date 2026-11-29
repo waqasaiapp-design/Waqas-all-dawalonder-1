@@ -83,15 +83,15 @@ const SAMPLE_VIDEOS: VideoData[] = [
     music: { title: 'Peaceful Ambient Sounds - Hokkaido Morning', author: 'Acoustic Journeys', duration: 18 },
     downloadPermitted: true,
     publishDate: '2026-10-14',
-    previewStreamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
+    previewStreamUrl: 'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4',
     formats: [
       {
         type: 'video',
         quality: 'Original High Definition (1080p)',
         format: 'mp4',
-        sizeApprox: '14.2 MB',
+        sizeApprox: '1.1 MB',
         url: '/api/download?type=video&id=7412948201948192031&filename=Hokkaido_Waterfall_NatureExplorers.mp4',
-        directUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
+        directUrl: 'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4',
         filename: 'Hokkaido_Waterfall_NatureExplorers.mp4',
       },
       {
@@ -134,15 +134,15 @@ const SAMPLE_VIDEOS: VideoData[] = [
     music: { title: 'YouTube Original Audio Track', author: 'Blender Foundation', duration: 60 },
     downloadPermitted: true,
     publishDate: '2026-09-20',
-    previewStreamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4',
+    previewStreamUrl: 'https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_1MB.mp4',
     formats: [
       {
         type: 'video',
         quality: 'YouTube HD Video (720p MP4)',
         format: 'mp4',
-        sizeApprox: '21.5 MB',
+        sizeApprox: '1.0 MB',
         url: '/api/download?type=video&id=yt_sample_nature_4k&filename=YouTube_Showcase_HD.mp4',
-        directUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4',
+        directUrl: 'https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_1MB.mp4',
         filename: 'YouTube_Showcase_HD.mp4',
       },
       {
@@ -185,15 +185,15 @@ const SAMPLE_VIDEOS: VideoData[] = [
     music: { title: 'Instagram Reel Audio - Urban Frames', author: 'Urban Frames', duration: 24 },
     downloadPermitted: true,
     publishDate: '2026-10-28',
-    previewStreamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyBlazes.mp4',
+    previewStreamUrl: 'https://www.w3schools.com/html/mov_bbb.mp4',
     formats: [
       {
         type: 'video',
         quality: 'Instagram Reel Video (HD MP4)',
         format: 'mp4',
-        sizeApprox: '16.8 MB',
+        sizeApprox: '0.8 MB',
         url: '/api/download?type=video&id=ig_sample_reel_01&filename=Instagram_Reel_UrbanFrames.mp4',
-        directUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyBlazes.mp4',
+        directUrl: 'https://www.w3schools.com/html/mov_bbb.mp4',
         filename: 'Instagram_Reel_UrbanFrames.mp4',
       },
       {
@@ -227,15 +227,15 @@ const SAMPLE_VIDEOS: VideoData[] = [
     music: { title: 'Facebook Watch Original Audio', author: 'Roast & Craft Daily', duration: 42 },
     downloadPermitted: true,
     publishDate: '2026-11-02',
-    previewStreamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerFun.mp4',
+    previewStreamUrl: 'https://test-videos.co.uk/vids/jellyfish/mp4/h264/360/Jellyfish_360_10s_1MB.mp4',
     formats: [
       {
         type: 'video',
         quality: 'Facebook 720p (HD MP4)',
         format: 'mp4',
-        sizeApprox: '19.4 MB',
+        sizeApprox: '1.0 MB',
         url: '/api/download?type=video&id=fb_sample_watch_01&filename=Facebook_Watch_HD.mp4',
-        directUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerFun.mp4',
+        directUrl: 'https://test-videos.co.uk/vids/jellyfish/mp4/h264/360/Jellyfish_360_10s_1MB.mp4',
         filename: 'Facebook_Watch_HD.mp4',
       },
       {
@@ -288,6 +288,10 @@ interface CachedFormatEntry {
 const FORMAT_CACHE = new Map<string, CachedFormatEntry>();
 const SSE_RESOLVED_CACHE = new Map<string, { url: string; timestamp: number }>();
 const SSE_INFLIGHT = new Map<string, Promise<string>>();
+const SSE_LISTENERS = new Map<string, Set<(progress: number) => void>>();
+const SSE_LAST_PROGRESS = new Map<string, number>();
+const SSE_ERRORS = new Map<string, string>();
+const MEDIA_PROBE_CACHE = new Map<string, { acceptRanges: boolean; totalBytes: number; timestamp: number }>();
 
 function normalizeInputUrl(inputUrl: string): string {
   let clean = inputUrl.trim();
@@ -342,6 +346,18 @@ function parseDurationToSeconds(val: unknown): number {
 }
 
 function getPlatformHeaders(platform: PlatformType, url: string): Record<string, string> {
+  if (
+    url.includes('mozilla.net') ||
+    url.includes('test-videos.co.uk') ||
+    url.includes('w3schools.com') ||
+    url.includes('soundhelix.com') ||
+    url.includes('unsplash.com')
+  ) {
+    return {
+      'User-Agent': DESKTOP_USER_AGENT,
+      Accept: '*/*',
+    };
+  }
   if (platform === 'tiktok') {
     return {
       'User-Agent': TIKTOK_USER_AGENT,
@@ -379,84 +395,187 @@ function registerFormat(
 }
 
 // Resolve J2Download SSE progress URL into the final MP4/MP3 download URL
-async function resolveSseDownloadUrl(sseUrl: string): Promise<string> {
-  if (!sseUrl.includes('/sse-progress')) return sseUrl;
+async function resolveSseDownloadUrl(
+  sseUrl: string,
+  onProgress?: (progress: number) => void
+): Promise<string> {
+  if (!sseUrl.includes('/sse-progress')) {
+    onProgress?.(100);
+    return sseUrl;
+  }
 
   const cached = SSE_RESOLVED_CACHE.get(sseUrl);
   if (cached && Date.now() - cached.timestamp < 15 * 60 * 1000) {
+    onProgress?.(100);
     return cached.url;
   }
 
+  if (onProgress) {
+    let set = SSE_LISTENERS.get(sseUrl);
+    if (!set) {
+      set = new Set();
+      SSE_LISTENERS.set(sseUrl, set);
+    }
+    set.add(onProgress);
+    const lastPct = SSE_LAST_PROGRESS.get(sseUrl);
+    if (typeof lastPct === 'number') {
+      try {
+        onProgress(lastPct);
+      } catch {
+        // ignore listener error
+      }
+    }
+  }
+
+  const notifyProgress = (pct: number) => {
+    SSE_LAST_PROGRESS.set(sseUrl, pct);
+    const listeners = SSE_LISTENERS.get(sseUrl);
+    if (listeners) {
+      listeners.forEach((cb) => {
+        try {
+          cb(pct);
+        } catch {
+          // ignore
+        }
+      });
+    }
+  };
+
   const existingPromise = SSE_INFLIGHT.get(sseUrl);
-  if (existingPromise) return existingPromise;
+  if (existingPromise) {
+    try {
+      return await existingPromise;
+    } finally {
+      if (onProgress) {
+        SSE_LISTENERS.get(sseUrl)?.delete(onProgress);
+      }
+    }
+  }
+
+  SSE_ERRORS.delete(sseUrl);
 
   const promise = (async () => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 55000);
-    try {
-      const res = await fetch(sseUrl, {
-        headers: {
-          'User-Agent': DESKTOP_USER_AGENT,
-          Accept: 'text/event-stream',
-        },
-        signal: controller.signal,
-      });
+    const deadline = Date.now() + 300000; // Up to 5 minutes for full movies & dramas
+    let lastError: any = null;
 
-      if (!res.ok || !res.body) {
-        throw new Error(`Stream preparation returned HTTP ${res.status}`);
-      }
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      if (Date.now() >= deadline) break;
+      const attemptController = new AbortController();
+      const remainingMs = Math.max(5000, Math.min(50000, deadline - Date.now()));
+      const timer = setTimeout(() => attemptController.abort(), remainingMs);
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+      try {
+        const res = await fetch(sseUrl, {
+          headers: {
+            'User-Agent': DESKTOP_USER_AGENT,
+            Accept: 'text/event-stream',
+          },
+          signal: attemptController.signal,
+        });
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        if (!res.ok || !res.body) {
+          throw new Error(`Stream preparation returned HTTP ${res.status}`);
+        }
 
-        // Parse complete SSE lines/events
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
 
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
+        const processLine = async (rawLine: string): Promise<string | null> => {
+          const trimmed = rawLine.trim();
+          if (!trimmed.startsWith('data:')) return null;
           const payloadStr = trimmed.slice(5).trim();
+          let payload: any;
           try {
-            const payload = JSON.parse(payloadStr);
-            if (payload?.download_url) {
-              SSE_RESOLVED_CACHE.set(sseUrl, {
-                url: payload.download_url,
-                timestamp: Date.now(),
-              });
-              try {
-                await reader.cancel();
-              } catch {
-                // ignore
-              }
-              return String(payload.download_url);
+            payload = JSON.parse(payloadStr);
+          } catch {
+            return null;
+          }
+          if (typeof payload?.progress === 'number') {
+            notifyProgress(Math.min(99, Math.max(0, Math.round(payload.progress))));
+          }
+          if (payload?.download_url) {
+            notifyProgress(100);
+            SSE_RESOLVED_CACHE.set(sseUrl, {
+              url: payload.download_url,
+              timestamp: Date.now(),
+            });
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
             }
-            if (payload?.status === 'error' || payload?.error) {
-              throw new Error(payload.error || payload.message || 'YouTube stream conversion failed');
+            return String(payload.download_url);
+          }
+          if (payload?.status === 'error' || payload?.error) {
+            const err: any = new Error(
+              payload.error || payload.message || 'YouTube stream conversion failed'
+            );
+            err.fatal = true;
+            throw err;
+          }
+          return null;
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (value) {
+            buffer += decoder.decode(value, { stream: !done });
+          }
+
+          const lines = buffer.split('\n');
+          buffer = done ? '' : lines.pop() || '';
+
+          for (const line of lines) {
+            const found = await processLine(line);
+            if (found) return found;
+          }
+
+          if (done) {
+            if (buffer.trim()) {
+              const found = await processLine(buffer);
+              if (found) return found;
             }
-          } catch (parseErr: any) {
-            if (parseErr?.message && parseErr.message !== 'Unexpected end of JSON input' && !parseErr.message.includes('JSON')) {
-              throw parseErr;
-            }
+            break;
           }
         }
+
+        lastError = new Error('Stream ended before completion');
+      } catch (err: any) {
+        if (err?.fatal) {
+          SSE_ERRORS.set(sseUrl, err.message || 'YouTube stream conversion failed');
+          throw err;
+        }
+        lastError = err;
+      } finally {
+        clearTimeout(timer);
       }
 
-      throw new Error('Timed out waiting for video download preparation.');
-    } finally {
-      clearTimeout(timer);
-      SSE_INFLIGHT.delete(sseUrl);
+      if (attempt < 8 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
     }
-  })();
+
+    const finalMsg =
+      lastError?.name === 'AbortError'
+        ? 'YouTube conversion timed out for this quality. Please try 480p or 360p.'
+        : lastError?.message ||
+          'YouTube stream conversion could not complete. Please try 480p or 360p.';
+    SSE_ERRORS.set(sseUrl, finalMsg);
+    throw new Error(finalMsg);
+  })().finally(() => {
+    SSE_INFLIGHT.delete(sseUrl);
+    SSE_LISTENERS.delete(sseUrl);
+  });
 
   SSE_INFLIGHT.set(sseUrl, promise);
-  return promise;
+  try {
+    return await promise;
+  } finally {
+    if (onProgress) {
+      SSE_LISTENERS.get(sseUrl)?.delete(onProgress);
+    }
+  }
 }
 
 async function fetchPrexzyAio(targetUrl: string): Promise<any | null> {
@@ -1120,13 +1239,17 @@ async function analyzeYouTube(trimmedUrl: string): Promise<VideoData> {
   const videoMedias = medias.filter((m) => m.type === 'video' && m.url);
   const audioMedias = medias.filter((m) => m.type === 'audio' && m.url);
 
-  // Order preferred video qualities: 720p, 1080p, 480p, 360p, 240p, 144p
+  // Order preferred video qualities: 720p, 1080p, 480p, 360p first (fast & reliable); 1440p/2160p lower
   const qualityRank = (q: string) => {
     const num = parseInt(q, 10) || 0;
     if (num === 720) return 1000;
     if (num === 1080) return 950;
-    if (num === 480) return 800;
-    if (num === 360) return 750;
+    if (num === 480) return 850;
+    if (num === 360) return 800;
+    if (num === 240) return 600;
+    if (num === 1440) return 500;
+    if (num === 2160) return 450;
+    if (num === 144) return 300;
     return num;
   };
   videoMedias.sort((a, b) => qualityRank(b.quality || '') - qualityRank(a.quality || ''));
@@ -1134,7 +1257,7 @@ async function analyzeYouTube(trimmedUrl: string): Promise<VideoData> {
   const formats: FormatOption[] = [];
   let previewSourceUrl = '';
 
-  // Keep up to top 4 video qualities (e.g. 720p, 1080p, 360p, 240p)
+  // Keep up to top 4 video qualities (prioritizing fast reliable 720p, 1080p, 480p, 360p)
   const chosenVideos = videoMedias.filter((_, i) => i < 4);
   chosenVideos.forEach((vm, idx) => {
     const qLabel = vm.quality || 'HD';
@@ -1147,10 +1270,14 @@ async function analyzeYouTube(trimmedUrl: string): Promise<VideoData> {
     const streamUrl = `/api/stream?key=${encodeURIComponent(key)}`;
     if (!previewSourceUrl || qLabel === '360p' || qLabel === '240p') {
       previewSourceUrl = streamUrl;
-      // Non-blocking background pre-warm for instant/faster playback & download
+      // Non-blocking background pre-warm for instant/faster preview
       if (vm.url.includes('/sse-progress')) {
         resolveSseDownloadUrl(vm.url).catch(() => {});
       }
+    }
+    if (idx === 0 && vm.url.includes('/sse-progress')) {
+      // Pre-warm primary download quality immediately in background
+      resolveSseDownloadUrl(vm.url).catch(() => {});
     }
 
     formats.push({
@@ -1484,6 +1611,186 @@ async function startServer() {
     }
   });
 
+  // Fast non-blocking status poll endpoint (avoids proxy timeouts on long movies & dramas)
+  const probeMediaMetadata = async (
+    finalUrl: string,
+    platform: PlatformType
+  ): Promise<{ acceptRanges: boolean; totalBytes: number }> => {
+    const cached = MEDIA_PROBE_CACHE.get(finalUrl);
+    if (cached && Date.now() - cached.timestamp < 10 * 60 * 1000) {
+      return { acceptRanges: cached.acceptRanges, totalBytes: cached.totalBytes };
+    }
+    try {
+      const headers = getPlatformHeaders(platform, finalUrl);
+      headers['Range'] = 'bytes=0-0';
+      const r = await fetch(finalUrl, { headers, signal: AbortSignal.timeout(7000) });
+      await r.body?.cancel().catch(() => {});
+      let totalBytes = 0;
+      let acceptRanges = false;
+      const cr = r.headers.get('content-range');
+      if (r.status === 206 && cr) {
+        acceptRanges = true;
+        const m = cr.match(/\/(\d+)/);
+        if (m) totalBytes = parseInt(m[1], 10) || 0;
+      } else {
+        const cl = r.headers.get('content-length');
+        if (cl) totalBytes = parseInt(cl, 10) || 0;
+        acceptRanges = (r.headers.get('accept-ranges') || '').toLowerCase() === 'bytes';
+      }
+      const meta = { acceptRanges, totalBytes };
+      MEDIA_PROBE_CACHE.set(finalUrl, { ...meta, timestamp: Date.now() });
+      return meta;
+    } catch {
+      return { acceptRanges: false, totalBytes: 0 };
+    }
+  };
+
+  app.get('/api/prepare-status', async (req: Request, res: Response) => {
+    try {
+      let cacheKey = (req.query.key as string) || '';
+      const fallbackUrl = (req.query.fallbackUrl as string) || '';
+      const formatType = (req.query.formatType as string) || 'video';
+      const formatLabel = (req.query.formatLabel as string) || '';
+
+      // If cacheKey was lost across restart, transparently re-analyze fallbackUrl
+      if ((!cacheKey || !FORMAT_CACHE.has(cacheKey)) && fallbackUrl) {
+        const platform = detectPlatform(fallbackUrl);
+        if (platform) {
+          let videoData: VideoData;
+          if (platform === 'tiktok') videoData = await analyzeTikTok(fallbackUrl);
+          else if (platform === 'facebook') videoData = await analyzeFacebook(fallbackUrl);
+          else if (platform === 'instagram') videoData = await analyzeInstagram(fallbackUrl);
+          else videoData = await analyzeYouTube(fallbackUrl);
+
+          const matchedFmt =
+            videoData.formats.find((f) => f.quality === formatLabel) ||
+            videoData.formats.find((f) => f.type === formatType) ||
+            videoData.formats[0];
+          const recoveredKey = matchedFmt?.url.match(/[?&]key=([^&]+)/)?.[1];
+          if (recoveredKey) {
+            cacheKey = recoveredKey;
+          }
+        }
+      }
+
+      if (!cacheKey || !FORMAT_CACHE.has(cacheKey)) {
+        res.status(404).json({
+          status: 'error',
+          error: 'Download session expired. Please analyze the video link again.',
+        });
+        return;
+      }
+
+      const entry = FORMAT_CACHE.get(cacheKey)!;
+
+      // SSE-backed YouTube conversion
+      if (entry.url.includes('/sse-progress')) {
+        const resolved = SSE_RESOLVED_CACHE.get(entry.url);
+        if (resolved && Date.now() - resolved.timestamp < 15 * 60 * 1000) {
+          const meta = await probeMediaMetadata(resolved.url, entry.platform);
+          res.json({
+            status: 'ready',
+            progress: 100,
+            key: cacheKey,
+            acceptRanges: meta.acceptRanges,
+            totalBytes: meta.totalBytes,
+          });
+          return;
+        }
+
+        const errMsg = SSE_ERRORS.get(entry.url);
+        if (errMsg && !SSE_INFLIGHT.has(entry.url)) {
+          res.json({ status: 'error', error: errMsg, key: cacheKey });
+          return;
+        }
+
+        if (!SSE_INFLIGHT.has(entry.url)) {
+          resolveSseDownloadUrl(entry.url).catch(() => {});
+        }
+
+        const pct = SSE_LAST_PROGRESS.get(entry.url);
+        res.json({
+          status: 'preparing',
+          progress: typeof pct === 'number' ? pct : 5,
+          key: cacheKey,
+        });
+        return;
+      }
+
+      // Direct URL or codyai worker
+      const finalUrl = await materializeDownloadUrl(entry.url);
+      if (finalUrl !== entry.url) {
+        entry.url = finalUrl;
+      }
+      const meta = await probeMediaMetadata(finalUrl, entry.platform);
+      res.json({
+        status: 'ready',
+        progress: 100,
+        key: cacheKey,
+        acceptRanges: meta.acceptRanges,
+        totalBytes: meta.totalBytes,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        status: 'error',
+        error: err?.message || 'Failed to prepare media stream.',
+      });
+    }
+  });
+
+  // API Route: Live SSE Prepare Stream (legacy keep-alive endpoint)
+  app.get('/api/prepare-stream', async (req: Request, res: Response) => {
+    const cacheKey = req.query.key as string;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEvent = (data: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    if (!cacheKey || !FORMAT_CACHE.has(cacheKey)) {
+      sendEvent({ status: 'error', error: 'Download session expired. Please analyze the video link again.' });
+      res.end();
+      return;
+    }
+
+    const entry = FORMAT_CACHE.get(cacheKey)!;
+    if (!entry.url.includes('/sse-progress')) {
+      sendEvent({ status: 'ready', progress: 100 });
+      res.end();
+      return;
+    }
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': ping\n\n');
+      }
+    }, 5000);
+
+    try {
+      sendEvent({ status: 'preparing', progress: 5 });
+      await resolveSseDownloadUrl(entry.url, (pct) => {
+        sendEvent({ status: 'preparing', progress: pct });
+      });
+      sendEvent({ status: 'ready', progress: 100 });
+    } catch (err: any) {
+      sendEvent({
+        status: 'error',
+        error: err?.message || 'Failed to prepare video stream.',
+      });
+    } finally {
+      clearInterval(heartbeat);
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
   // API Route: Attachment Download Stream Proxy
   app.get('/api/download', async (req: Request, res: Response) => {
     try {
@@ -1529,9 +1836,14 @@ async function startServer() {
       const finalUrl = await materializeDownloadUrl(targetUrl);
       const filename = customFilename || defaultFilename;
       const headers = getPlatformHeaders(platform, finalUrl);
+      if (req.headers.range) {
+        headers['Range'] = req.headers.range;
+      }
 
       const mediaResponse = await fetch(finalUrl, { headers });
-      if (!mediaResponse.ok) {
+      if (!mediaResponse.ok && mediaResponse.status !== 206) {
+        SSE_RESOLVED_CACHE.delete(targetUrl);
+        MEDIA_PROBE_CACHE.delete(finalUrl);
         console.error('Remote media fetch failed with status:', mediaResponse.status);
         res.status(502).json({
           success: false,
@@ -1540,6 +1852,7 @@ async function startServer() {
         return;
       }
 
+      res.status(mediaResponse.status === 206 ? 206 : 200);
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="${filename.replace(/"/g, '')}"`
@@ -1548,6 +1861,16 @@ async function startServer() {
         'Content-Type',
         mediaResponse.headers.get('content-type') || defaultContentType
       );
+
+      const acceptRanges = mediaResponse.headers.get('accept-ranges');
+      if (acceptRanges || mediaResponse.status === 206) {
+        res.setHeader('Accept-Ranges', acceptRanges || 'bytes');
+      }
+
+      const contentRange = mediaResponse.headers.get('content-range');
+      if (contentRange) {
+        res.setHeader('Content-Range', contentRange);
+      }
 
       const contentLength = mediaResponse.headers.get('content-length');
       if (contentLength) {

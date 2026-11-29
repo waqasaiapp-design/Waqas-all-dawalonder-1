@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { VideoData, FormatOption } from '../types.ts';
+import { VideoData, FormatOption, ActiveDownloadTask, SavedDownloadItem } from '../types.ts';
 import { PLATFORM_META, PlatformIcon } from './PlatformIcon.tsx';
+import { formatBytes } from '../utils/downloadsDb.ts';
 import {
   Download,
   Music,
@@ -17,6 +18,7 @@ import {
   FileAudio,
   Image as ImageIcon,
   Loader2,
+  FolderDown,
 } from 'lucide-react';
 
 interface VideoResultProps {
@@ -24,6 +26,9 @@ interface VideoResultProps {
   onDownload: (format: FormatOption) => void;
   onCopyLink: (link: string) => void;
   onShare: (video: VideoData) => void;
+  activeTasks: ActiveDownloadTask[];
+  savedItems: SavedDownloadItem[];
+  onOpenDownloads: () => void;
 }
 
 export const VideoResult: React.FC<VideoResultProps> = ({
@@ -31,9 +36,11 @@ export const VideoResult: React.FC<VideoResultProps> = ({
   onDownload,
   onCopyLink,
   onShare,
+  activeTasks,
+  savedItems,
+  onOpenDownloads,
 }) => {
   const [activeMediaTab, setActiveMediaTab] = useState<'preview' | 'cover'>('preview');
-  const [downloadingFormatKey, setDownloadingFormatKey] = useState<string | null>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
 
   const previewUrl =
@@ -60,17 +67,6 @@ export const VideoResult: React.FC<VideoResultProps> = ({
     return `${mins}:${rem < 10 ? `0${rem}` : rem}`;
   };
 
-  const handleDownloadClick = async (fmt: FormatOption, fmtKey: string) => {
-    setDownloadingFormatKey(fmtKey);
-    try {
-      await onDownload(fmt);
-    } finally {
-      setTimeout(() => {
-        setDownloadingFormatKey(null);
-      }, 1200);
-    }
-  };
-
   const platformMeta = PLATFORM_META[video.platform || 'tiktok'];
   const isLandscape = video.aspectRatio === 'landscape';
 
@@ -95,7 +91,7 @@ export const VideoResult: React.FC<VideoResultProps> = ({
             <span className="truncate">
               {platformMeta.label} ·{' '}
               {video.downloadPermitted
-                ? 'Authorized Media · Ready to Download'
+                ? 'Authorized Media · Downloads In-App'
                 : 'Download Restricted by Creator / Platform'}
             </span>
           </div>
@@ -183,7 +179,7 @@ export const VideoResult: React.FC<VideoResultProps> = ({
             </div>
           </div>
 
-          {/* Right Column: Video Details & Download Options */}
+          {/* Right Column: Video Details & In-App Download Options */}
           <div className="md:col-span-7 flex flex-col justify-between space-y-6">
             <div className="space-y-4">
               {/* Creator Profile Lockup */}
@@ -284,25 +280,35 @@ export const VideoResult: React.FC<VideoResultProps> = ({
             <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Available Downloads
+                  Download Inside App
                 </h4>
-                {video.platform === 'youtube' && video.downloadPermitted && (
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    HD streams prepare in ~10–25s on click
-                  </span>
-                )}
+                <button
+                  onClick={onOpenDownloads}
+                  className="text-xs font-semibold text-purple-600 hover:text-purple-700 dark:text-purple-400 dark:hover:text-purple-300 flex items-center gap-1"
+                >
+                  <FolderDown className="w-3.5 h-3.5" />
+                  <span>Open My Downloads</span>
+                </button>
               </div>
 
               {video.downloadPermitted ? (
                 <div className="space-y-2.5">
                   {video.formats.map((fmt, idx) => {
                     const fmtKey = fmt.id || `${fmt.type}_${idx}`;
-                    const isCurrentLoading = downloadingFormatKey === fmtKey;
+                    const activeTask = activeTasks.find(
+                      (t) => t.videoId === video.id && t.formatLabel === fmt.quality && t.status !== 'error'
+                    );
+                    const savedMatch = savedItems.find(
+                      (s) => s.videoId === video.id && s.formatLabel === fmt.quality
+                    );
+                    const isDownloading = Boolean(activeTask);
+                    const isPrimary = idx === 0 && fmt.type === 'video';
+
                     const iconMap = {
                       video: (
                         <FileVideo
                           className={`w-4 h-4 shrink-0 ${
-                            idx === 0 ? 'text-white' : 'text-purple-500 dark:text-purple-400'
+                            isPrimary ? 'text-white' : 'text-purple-500 dark:text-purple-400'
                           }`}
                         />
                       ),
@@ -310,64 +316,97 @@ export const VideoResult: React.FC<VideoResultProps> = ({
                       cover: <ImageIcon className="w-4 h-4 text-emerald-500 dark:text-emerald-400 shrink-0" />,
                     };
 
-                    const isPrimary = idx === 0 && fmt.type === 'video';
-
                     return (
-                      <button
-                        key={fmtKey}
-                        onClick={() => handleDownloadClick(fmt, fmtKey)}
-                        disabled={isCurrentLoading}
-                        className={`w-full p-3.5 rounded-xl border flex items-center justify-between gap-3 transition-all duration-200 text-left group ${
-                          isPrimary
-                            ? 'bg-gradient-to-r from-purple-600 via-indigo-600 to-blue-600 hover:from-purple-500 hover:to-blue-500 text-white border-purple-400/30 shadow-lg shadow-purple-600/20'
-                            : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200 hover:border-slate-300 dark:bg-slate-800/80 dark:hover:bg-slate-700/80 dark:text-slate-200 dark:border-slate-700/70 dark:hover:border-slate-600'
-                        }`}
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div
-                            className={`p-2 rounded-lg ${
-                              isPrimary ? 'bg-white/20' : 'bg-white dark:bg-slate-900/60 border border-slate-200 dark:border-transparent'
-                            }`}
-                          >
-                            {iconMap[fmt.type]}
-                          </div>
-                          <div className="min-w-0">
-                            <p className="font-semibold text-sm truncate">{fmt.quality}</p>
-                            <p
-                              className={`text-xs ${
-                                isPrimary ? 'text-purple-100' : 'text-slate-500 dark:text-slate-400'
-                              }`}
-                            >
-                              Format: {fmt.format.toUpperCase()} · {fmt.sizeApprox}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          {isCurrentLoading ? (
-                            <Loader2
-                              className={`w-4 h-4 animate-spin ${
-                                isPrimary ? 'text-white' : 'text-purple-600 dark:text-purple-400'
-                              }`}
-                            />
-                          ) : (
+                      <div key={fmtKey} className="space-y-1.5">
+                        <button
+                          onClick={() => (savedMatch ? onOpenDownloads() : onDownload(fmt))}
+                          disabled={isDownloading}
+                          className={`w-full p-3.5 rounded-xl border flex items-center justify-between gap-3 transition-all duration-200 text-left group ${
+                            isPrimary
+                              ? 'bg-gradient-to-r from-purple-600 via-indigo-600 to-blue-600 hover:from-purple-500 hover:to-blue-500 text-white border-purple-400/30 shadow-lg shadow-purple-600/20'
+                              : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200 hover:border-slate-300 dark:bg-slate-800/80 dark:hover:bg-slate-700/80 dark:text-slate-200 dark:border-slate-700/70 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
                             <div
-                              className={`p-2 rounded-lg transition-transform group-hover:scale-110 ${
+                              className={`p-2 rounded-lg ${
                                 isPrimary
-                                  ? 'bg-white/20 text-white'
-                                  : 'bg-purple-100 text-purple-700 dark:bg-purple-600/20 dark:text-purple-300'
+                                  ? 'bg-white/20'
+                                  : 'bg-white dark:bg-slate-900/60 border border-slate-200 dark:border-transparent'
                               }`}
                             >
-                              <Download className="w-4 h-4" />
+                              {iconMap[fmt.type]}
                             </div>
-                          )}
-                        </div>
-                      </button>
+                            <div className="min-w-0">
+                              <p className="font-semibold text-sm truncate">{fmt.quality}</p>
+                              <p
+                                className={`text-xs ${
+                                  isPrimary ? 'text-purple-100' : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {activeTask
+                                  ? activeTask.status === 'preparing'
+                                    ? activeTask.progress >= 0
+                                      ? `Preparing video stream (${activeTask.progress}%)...`
+                                      : 'Preparing video stream inside app...'
+                                    : activeTask.totalBytes > 0
+                                    ? `Downloading ${formatBytes(activeTask.loadedBytes)} / ${formatBytes(activeTask.totalBytes)} (${activeTask.progress}%)`
+                                    : `Downloading ${formatBytes(activeTask.loadedBytes)}...`
+                                  : savedMatch
+                                  ? `Saved in App (${formatBytes(savedMatch.fileSize)}) · Tap to Play`
+                                  : `Format: ${fmt.format.toUpperCase()} · ${fmt.sizeApprox}`}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            {isDownloading ? (
+                              <Loader2
+                                className={`w-4 h-4 animate-spin ${
+                                  isPrimary ? 'text-white' : 'text-purple-600 dark:text-purple-400'
+                                }`}
+                              />
+                            ) : savedMatch ? (
+                              <div
+                                className={`p-2 rounded-lg ${
+                                  isPrimary
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-600/20 dark:text-emerald-300'
+                                }`}
+                              >
+                                <CheckCircle2 className="w-4 h-4" />
+                              </div>
+                            ) : (
+                              <div
+                                className={`p-2 rounded-lg transition-transform group-hover:scale-110 ${
+                                  isPrimary
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-purple-100 text-purple-700 dark:bg-purple-600/20 dark:text-purple-300'
+                                }`}
+                              >
+                                <Download className="w-4 h-4" />
+                              </div>
+                            )}
+                          </div>
+                        </button>
+
+                        {activeTask && (
+                          <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                            {activeTask.progress >= 0 ? (
+                              <div
+                                className="h-full bg-gradient-to-r from-purple-500 to-blue-500 transition-all duration-200"
+                                style={{ width: `${Math.max(6, activeTask.progress)}%` }}
+                              />
+                            ) : (
+                              <div className="h-full w-2/3 bg-gradient-to-r from-purple-500 to-blue-500 animate-pulse" />
+                            )}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
               ) : (
-                /* Creator Restricted Warning */
                 <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-600/40 dark:text-amber-200 space-y-2">
                   <div className="flex items-center gap-2 font-semibold text-sm">
                     <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />

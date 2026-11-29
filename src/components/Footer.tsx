@@ -31,6 +31,9 @@ export const Footer: React.FC<FooterProps> = ({ onSelectTab }) => {
             <button onClick={() => onSelectTab('home')} className="hover:text-slate-950 dark:hover:text-white transition-colors">
               Home
             </button>
+            <button onClick={() => onSelectTab('downloads')} className="hover:text-slate-950 dark:hover:text-white transition-colors">
+              Downloads
+            </button>
             <button onClick={() => onSelectTab('how-to-use')} className="hover:text-slate-950 dark:hover:text-white transition-colors">
               How to Use
             </button>

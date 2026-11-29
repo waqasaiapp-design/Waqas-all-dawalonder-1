@@ -64,5 +64,41 @@ export interface DownloadHistoryItem {
   timestamp: number;
 }
 
-export type PageTab = 'home' | 'how-to-use' | 'faq' | 'privacy' | 'contact';
+export interface SavedDownloadItem {
+  id: string;
+  videoId: string;
+  platform: PlatformType;
+  title: string;
+  authorName: string;
+  authorUsername: string;
+  thumbnail: string;
+  formatType: 'video' | 'audio' | 'cover';
+  formatLabel: string;
+  mimeType: string;
+  fileSize: number;
+  filename: string;
+  originalUrl: string;
+  createdAt: number;
+}
+
+export interface ActiveDownloadTask {
+  id: string;
+  videoId: string;
+  platform: PlatformType;
+  title: string;
+  authorName: string;
+  authorUsername: string;
+  thumbnail: string;
+  formatType: 'video' | 'audio' | 'cover';
+  formatLabel: string;
+  filename: string;
+  originalUrl: string;
+  status: 'preparing' | 'downloading' | 'error';
+  loadedBytes: number;
+  totalBytes: number;
+  progress: number; // 0..100 or -1 when total size unknown
+  error?: string;
+}
+
+export type PageTab = 'home' | 'downloads' | 'how-to-use' | 'faq' | 'privacy' | 'contact';
 export type ThemeMode = 'dark' | 'light';

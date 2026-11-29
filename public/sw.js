@@ -1,4 +1,4 @@
-const CACHE_NAME = 'waqas-downloader-v2';
+const CACHE_NAME = 'waqas-downloader-v5';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
