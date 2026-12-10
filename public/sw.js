@@ -1,7 +1,6 @@
-const CACHE_NAME = 'waqas-downloader-v5';
+const CACHE_NAME = 'waqas-downloader-v10';
+
 const PRECACHE_ASSETS = [
-  '/',
-  '/index.html',
   '/manifest.webmanifest',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
@@ -24,13 +23,11 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((cacheNames) => {
-        return Promise.all(
-          cacheNames
-            .filter((name) => name !== CACHE_NAME)
-            .map((name) => caches.delete(name))
-        );
-      })
+      .then((cacheNames) =>
+        Promise.all(
+          cacheNames.filter((name) => name !== CACHE_NAME).map((name) => caches.delete(name))
+        )
+      )
       .then(() => self.clients.claim())
   );
 });
@@ -38,36 +35,44 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Bypass API calls, streaming proxies, and external analytics - always fetch live
+  // Bypass API calls, dev Vite sources, and external origins - always fetch live
   if (
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/node_modules/') ||
     event.request.method !== 'GET' ||
     url.origin !== self.location.origin
   ) {
     return;
   }
 
-  // HTML Navigation: Network first, fallback to cached index.html
-  if (event.request.mode === 'navigate') {
+  // HTML Navigation & app JS/CSS bundles: Network-First so users always get latest updates immediately
+  if (
+    event.request.mode === 'navigate' ||
+    url.pathname === '/' ||
+    url.pathname.endsWith('.html') ||
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.css')
+  ) {
     event.respondWith(
       fetch(event.request)
         .then((response) => {
-          if (response && response.status === 200) {
+          if (response && response.status === 200 && response.type === 'basic') {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
           }
           return response;
         })
-        .catch(() => caches.match('/index.html') || caches.match('/'))
+        .catch(() => caches.match(event.request).then((m) => m || caches.match('/')))
     );
     return;
   }
 
-  // Static assets (CSS, JS, Fonts, Images): Stale-While-Revalidate / Cache First
+  // Immutable icons & manifest: Cache-First with background refresh
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
       if (cachedResponse) {
-        // Fetch in background to update cache
         fetch(event.request)
           .then((networkResponse) => {
             if (networkResponse && networkResponse.status === 200) {

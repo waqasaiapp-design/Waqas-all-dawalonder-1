@@ -1,7 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ActiveDownloadTask, SavedDownloadItem } from '../types.ts';
 import { PLATFORM_META, PlatformIcon } from './PlatformIcon.tsx';
-import { formatBytes, getDownloadBlobFromDb } from '../utils/downloadsDb.ts';
+import {
+  exportBlobToDevice,
+  formatBytes,
+  getCachedBlob,
+  getDownloadBlobFromDb,
+  setCachedBlob,
+  shareSavedFileToDevice,
+} from '../utils/downloadsDb.ts';
 import {
   Download,
   Play,
@@ -17,11 +24,16 @@ import {
   AlertCircle,
   ExternalLink,
   CheckCircle2,
+  Share2,
 } from 'lucide-react';
 
 interface DownloadsPageProps {
   savedItems: SavedDownloadItem[];
   activeTasks: ActiveDownloadTask[];
+  autoSaveToGallery: boolean;
+  recentCompletedId?: string | null;
+  onDismissRecentCompleted?: () => void;
+  onToggleAutoSaveGallery: () => void;
   onCancelTask: (taskId: string) => void;
   onDismissTask: (taskId: string) => void;
   onDeleteSaved: (id: string) => void;
@@ -33,6 +45,10 @@ interface DownloadsPageProps {
 export const DownloadsPage: React.FC<DownloadsPageProps> = ({
   savedItems,
   activeTasks,
+  autoSaveToGallery,
+  recentCompletedId,
+  onDismissRecentCompleted,
+  onToggleAutoSaveGallery,
   onCancelTask,
   onDismissTask,
   onDeleteSaved,
@@ -44,6 +60,72 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
   const [playingItem, setPlayingItem] = useState<SavedDownloadItem | null>(null);
   const [playingObjectUrl, setPlayingObjectUrl] = useState<string | null>(null);
   const [isOpeningMedia, setIsOpeningMedia] = useState<string | null>(null);
+  const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
+
+  const blobUrlsRef = useRef<Record<string, string>>({});
+
+  const recentCompletedItem = recentCompletedId
+    ? savedItems.find((s) => s.id === recentCompletedId) || null
+    : null;
+
+  // Preload local in-app blob URLs so Save to Gallery & Share stay 100% inside the app (never opens Chrome)
+  useEffect(() => {
+    let cancelled = false;
+    const validIds = new Set(savedItems.map((i) => i.id));
+
+    // Revoke any URLs for removed items
+    let changed = false;
+    for (const key of Object.keys(blobUrlsRef.current)) {
+      if (!validIds.has(key)) {
+        try {
+          URL.revokeObjectURL(blobUrlsRef.current[key]);
+        } catch {
+          // ignore
+        }
+        delete blobUrlsRef.current[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      setBlobUrls({ ...blobUrlsRef.current });
+    }
+
+    const loadMissing = async () => {
+      for (const item of savedItems) {
+        if (cancelled) break;
+        if (blobUrlsRef.current[item.id]) continue;
+        try {
+          const blob = getCachedBlob(item.id) || (await getDownloadBlobFromDb(item.id));
+          if (blob && !cancelled) {
+            setCachedBlob(item.id, blob);
+            const url = URL.createObjectURL(blob);
+            blobUrlsRef.current[item.id] = url;
+            setBlobUrls((prev) => ({ ...prev, [item.id]: url }));
+          }
+        } catch {
+          // ignore per-item error
+        }
+      }
+    };
+    loadMissing();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [savedItems]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(blobUrlsRef.current).forEach((u) => {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      });
+      blobUrlsRef.current = {};
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -64,11 +146,12 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
   const handlePlayInApp = async (item: SavedDownloadItem) => {
     setIsOpeningMedia(item.id);
     try {
-      const blob = await getDownloadBlobFromDb(item.id);
+      const blob = getCachedBlob(item.id) || (await getDownloadBlobFromDb(item.id));
       if (!blob) {
         onToast('Downloaded file could not be loaded from app storage.', 'error');
         return;
       }
+      setCachedBlob(item.id, blob);
       if (playingObjectUrl) {
         URL.revokeObjectURL(playingObjectUrl);
       }
@@ -82,24 +165,55 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
     }
   };
 
-  const handleExportToDevice = async (item: SavedDownloadItem) => {
+  // Pure in-app local Blob save (never redirects to Chrome or external URLs)
+  const handleLocalBlobSave = async (item: SavedDownloadItem) => {
+    const cached = getCachedBlob(item.id);
+    if (cached) {
+      exportBlobToDevice(cached, item.filename);
+      onToast(`Saved from App to Gallery / Downloads: ${item.filename}`, 'success');
+      return;
+    }
     try {
       const blob = await getDownloadBlobFromDb(item.id);
       if (!blob) {
         onToast('File not found in app storage.', 'error');
         return;
       }
-      const objectUrl = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = objectUrl;
-      link.download = item.filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-      onToast(`Saved copy to device: ${item.filename}`, 'success');
+      setCachedBlob(item.id, blob);
+      exportBlobToDevice(blob, item.filename);
+      onToast(`Saved from App to Gallery / Downloads: ${item.filename}`, 'success');
     } catch {
-      onToast('Could not save file to device storage.', 'error');
+      onToast('Could not save file from app storage.', 'error');
+    }
+  };
+
+  const handleShareToGallery = async (item: SavedDownloadItem) => {
+    const cached = getCachedBlob(item.id);
+    if (cached) {
+      const status = await shareSavedFileToDevice(cached, item.filename, item.title);
+      if (status === 'shared') {
+        onToast('Saved / shared directly from app!', 'success');
+        return;
+      }
+      if (status === 'cancelled') return;
+    }
+    try {
+      const blob = cached || (await getDownloadBlobFromDb(item.id));
+      if (!blob) {
+        onToast('File not found in app storage.', 'error');
+        return;
+      }
+      setCachedBlob(item.id, blob);
+      const status = await shareSavedFileToDevice(blob, item.filename, item.title);
+      if (status === 'shared') {
+        onToast('Saved / shared directly from app!', 'success');
+        return;
+      }
+      if (status === 'cancelled') return;
+      exportBlobToDevice(blob, item.filename);
+      onToast(`Saved to Device / Gallery: ${item.filename}`, 'success');
+    } catch {
+      onToast('Tap "Save to Gallery" to save locally.', 'info');
     }
   };
 
@@ -117,6 +231,42 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
     if (hours < 24) return `${hours}h ago`;
     const days = Math.floor(hours / 24);
     return `${days}d ago`;
+  };
+
+  const renderGallerySaveControl = (item: SavedDownloadItem, variant: 'banner' | 'card' | 'modal') => {
+    const readyBlobUrl = blobUrls[item.id];
+    const className =
+      variant === 'banner'
+        ? 'px-3.5 py-2 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 shadow-sm flex items-center gap-1.5 transition-colors'
+        : variant === 'modal'
+        ? 'px-4 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-purple-600 to-blue-600 hover:from-purple-500 hover:to-blue-500 flex items-center gap-1.5 shrink-0'
+        : 'py-2 px-3 rounded-xl text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 dark:text-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 flex items-center gap-1.5 transition-colors';
+
+    if (readyBlobUrl) {
+      return (
+        <a
+          href={readyBlobUrl}
+          download={item.filename}
+          onClick={() => onToast(`Saving to Gallery / Downloads: ${item.filename}`, 'success')}
+          className={className}
+          title="Save directly from app to Phone Gallery / Downloads"
+        >
+          <Download className="w-3.5 h-3.5" />
+          <span className={variant === 'card' ? 'hidden sm:inline' : ''}>Save to Gallery</span>
+        </a>
+      );
+    }
+
+    return (
+      <button
+        onClick={() => handleLocalBlobSave(item)}
+        className={className}
+        title="Save directly from app to Phone Gallery / Downloads"
+      >
+        <Download className="w-3.5 h-3.5" />
+        <span className={variant === 'card' ? 'hidden sm:inline' : ''}>Save to Gallery</span>
+      </button>
+    );
   };
 
   return (
@@ -140,7 +290,21 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 self-start sm:self-center">
+        <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-center">
+          <button
+            onClick={onToggleAutoSaveGallery}
+            aria-pressed={autoSaveToGallery}
+            className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold border flex items-center gap-1.5 transition-colors ${
+              autoSaveToGallery
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-700/60 dark:hover:bg-emerald-950/60'
+                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100 dark:bg-slate-800/80 dark:text-slate-300 dark:border-slate-700 dark:hover:bg-slate-700'
+            }`}
+            title="Automatically save to Phone Gallery / Downloads folder when in-app download hits 100%"
+          >
+            <FolderDown className="w-4 h-4 shrink-0" />
+            <span>Auto-Save to Gallery: {autoSaveToGallery ? 'ON' : 'OFF'}</span>
+          </button>
+
           <button
             onClick={onGoHome}
             className="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-100 border border-slate-200 dark:text-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 dark:border-slate-700 flex items-center gap-1.5 transition-colors"
@@ -160,6 +324,43 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
           )}
         </div>
       </div>
+
+      {/* Instant 100% Complete In-App Save Banner (100% local, never opens Chrome) */}
+      {recentCompletedItem && (
+        <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 dark:bg-emerald-950/35 dark:border-emerald-700/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-start gap-3 min-w-0">
+            <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-emerald-900 dark:text-emerald-200 truncate">
+                100% Complete Inside App: {recentCompletedItem.title}
+              </p>
+              <p className="text-xs text-emerald-800 dark:text-emerald-300/85">
+                Saved inside App ({formatBytes(recentCompletedItem.fileSize)}). Play offline right here or save locally to your Phone Gallery:
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {renderGallerySaveControl(recentCompletedItem, 'banner')}
+            <button
+              onClick={() => handleShareToGallery(recentCompletedItem)}
+              className="px-3 py-2 rounded-xl text-xs font-semibold text-emerald-800 bg-white hover:bg-emerald-100 border border-emerald-200 dark:text-emerald-200 dark:bg-slate-900/70 dark:border-emerald-700/60 dark:hover:bg-slate-800 flex items-center gap-1.5 transition-colors"
+              title="Save / Share directly to Photos or Files"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span>Save / Share</span>
+            </button>
+            {onDismissRecentCompleted && (
+              <button
+                onClick={onDismissRecentCompleted}
+                className="p-1.5 rounded-lg text-emerald-700 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900/50 transition-colors"
+                aria-label="Dismiss banner"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Active In-App Downloads Queue */}
       {activeTasks.length > 0 && (
@@ -208,12 +409,14 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
                           <span className="font-mono">
                             {task.status === 'preparing'
                               ? task.progress >= 0
-                                ? `Preparing stream (${task.progress}%)...`
-                                : 'Preparing stream...'
+                                ? `Preparing stream (${task.progress}%) · starts automatically...`
+                                : 'Preparing fast stream...'
                               : task.status === 'downloading'
-                              ? task.totalBytes > 0
-                                ? `${formatBytes(task.loadedBytes)} / ${formatBytes(task.totalBytes)} (${task.progress}%)`
-                                : `${formatBytes(task.loadedBytes)} downloaded`
+                              ? `${
+                                  task.totalBytes > 0
+                                    ? `${formatBytes(task.loadedBytes)} / ${formatBytes(task.totalBytes)} (${task.progress}%)`
+                                    : `${formatBytes(task.loadedBytes)} downloaded`
+                                }${task.speedBps && task.speedBps > 0 ? ` · ${formatBytes(task.speedBps)}/s` : ''}`
                               : task.error || 'Download failed'}
                           </span>
                         </div>
@@ -344,7 +547,7 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
                       <span className="text-slate-400">·</span>
                       <span className="text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                         <CheckCircle2 className="w-3 h-3" />
-                        Saved in App
+                        {item.savedToGallery ? 'Saved in App & Gallery' : 'Saved in App'}
                       </span>
                     </div>
 
@@ -373,13 +576,14 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
                     <span>{item.formatType === 'cover' ? 'View' : 'Play in App'}</span>
                   </button>
 
+                  {renderGallerySaveControl(item, 'card')}
+
                   <button
-                    onClick={() => handleExportToDevice(item)}
-                    className="py-2 px-3 rounded-xl text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 dark:text-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 flex items-center gap-1.5 transition-colors"
-                    title="Save copy to phone Gallery / Files"
+                    onClick={() => handleShareToGallery(item)}
+                    className="p-2 rounded-xl text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 dark:text-slate-300 dark:hover:text-white dark:bg-slate-800 dark:hover:bg-slate-700 transition-colors"
+                    title="Save / Share to Phone Photos"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Save to Phone</span>
+                    <Share2 className="w-3.5 h-3.5" />
                   </button>
 
                   <a
@@ -415,7 +619,7 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
                 No Downloaded Videos Yet
               </h3>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                When you download a video, MP3, or cover from TikTok, YouTube, Instagram, or Facebook, it downloads directly inside the app and appears right here for offline playback.
+                When you download a video, MP3, or cover from TikTok, YouTube, Instagram, or Facebook, it downloads 100% inside the app and saves locally without opening Chrome.
               </p>
             </div>
             <button
@@ -487,13 +691,16 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
 
             <div className="px-5 py-3.5 border-t border-slate-800 flex items-center justify-between gap-3">
               <span className="text-xs text-slate-400 truncate">{playingItem.filename}</span>
-              <button
-                onClick={() => handleExportToDevice(playingItem)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-purple-600 to-blue-600 hover:from-purple-500 hover:to-blue-500 flex items-center gap-1.5 shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Save to Phone</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {renderGallerySaveControl(playingItem, 'modal')}
+                <button
+                  onClick={() => handleShareToGallery(playingItem)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 flex items-center gap-1.5"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Share</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

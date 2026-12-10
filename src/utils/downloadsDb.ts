@@ -132,3 +132,95 @@ export function formatBytes(bytes: number): string {
   const value = bytes / Math.pow(1024, i);
   return `${value.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
+
+const IN_MEMORY_BLOB_CACHE = new Map<string, Blob>();
+
+export function setCachedBlob(id: string, blob: Blob): void {
+  // Keep memory usage bounded to latest 8 items
+  if (IN_MEMORY_BLOB_CACHE.size >= 8) {
+    const oldestKey = IN_MEMORY_BLOB_CACHE.keys().next().value;
+    if (oldestKey) IN_MEMORY_BLOB_CACHE.delete(oldestKey);
+  }
+  IN_MEMORY_BLOB_CACHE.set(id, blob);
+}
+
+export function getCachedBlob(id: string): Blob | null {
+  return IN_MEMORY_BLOB_CACHE.get(id) || null;
+}
+
+export function deleteCachedBlob(id: string): void {
+  IN_MEMORY_BLOB_CACHE.delete(id);
+}
+
+export function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent);
+}
+
+export function buildDirectExportUrl(item: {
+  downloadUrl?: string;
+  originalUrl: string;
+  formatType: string;
+  formatLabel: string;
+  filename: string;
+}): string {
+  const keyMatch = item.downloadUrl?.match(/[?&]key=([^&]+)/);
+  const key = keyMatch?.[1] ? decodeURIComponent(keyMatch[1]) : '';
+  const params = new URLSearchParams({
+    url: item.originalUrl,
+    formatType: item.formatType,
+    formatLabel: item.formatLabel,
+    filename: item.filename,
+  });
+  if (key) params.set('key', key);
+  return `/api/direct-export?${params.toString()}`;
+}
+
+export function exportBlobToDevice(blob: Blob, filename: string): boolean {
+  try {
+    const href = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(href);
+      } catch {
+        // ignore revocation errors
+      }
+    }, 20000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function shareSavedFileToDevice(
+  blob: Blob,
+  filename: string,
+  title?: string
+): Promise<'shared' | 'unsupported' | 'cancelled' | 'failed'> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.share || !navigator.canShare) {
+      return 'unsupported';
+    }
+    const file = new File([blob], filename, { type: blob.type || 'video/mp4' });
+    if (!navigator.canShare({ files: [file] })) {
+      return 'unsupported';
+    }
+    await navigator.share({
+      title: title || filename,
+      files: [file],
+    });
+    return 'shared';
+  } catch (err: any) {
+    if (err?.name === 'AbortError') return 'cancelled';
+    return 'failed';
+  }
+}

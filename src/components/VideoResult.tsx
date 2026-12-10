@@ -44,9 +44,9 @@ export const VideoResult: React.FC<VideoResultProps> = ({
   const [previewFailed, setPreviewFailed] = useState(false);
 
   const previewUrl =
-    video.previewStreamUrl ||
-    video.formats.find((f) => f.type === 'video')?.directUrl ||
-    '';
+    video.previewStreamUrl !== undefined
+      ? video.previewStreamUrl
+      : video.formats.find((f) => f.type === 'video')?.directUrl || '';
 
   useEffect(() => {
     setPreviewFailed(false);
@@ -349,9 +349,11 @@ export const VideoResult: React.FC<VideoResultProps> = ({
                                     ? activeTask.progress >= 0
                                       ? `Preparing video stream (${activeTask.progress}%)...`
                                       : 'Preparing video stream inside app...'
-                                    : activeTask.totalBytes > 0
-                                    ? `Downloading ${formatBytes(activeTask.loadedBytes)} / ${formatBytes(activeTask.totalBytes)} (${activeTask.progress}%)`
-                                    : `Downloading ${formatBytes(activeTask.loadedBytes)}...`
+                                    : `${
+                                        activeTask.totalBytes > 0
+                                          ? `Downloading ${formatBytes(activeTask.loadedBytes)} / ${formatBytes(activeTask.totalBytes)} (${activeTask.progress}%)`
+                                          : `Downloading ${formatBytes(activeTask.loadedBytes)}...`
+                                      }${activeTask.speedBps && activeTask.speedBps > 0 ? ` · ${formatBytes(activeTask.speedBps)}/s` : ''}`
                                   : savedMatch
                                   ? `Saved in App (${formatBytes(savedMatch.fileSize)}) · Tap to Play`
                                   : `Format: ${fmt.format.toUpperCase()} · ${fmt.sizeApprox}`}

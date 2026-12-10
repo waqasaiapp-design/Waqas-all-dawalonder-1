@@ -15,9 +15,9 @@ export function usePWAInstall() {
     if ('serviceWorker' in navigator) {
       const registerSw = () => {
         navigator.serviceWorker
-          .register('/sw.js')
+          .register('/sw.js', { updateViaCache: 'none' })
           .then((reg) => {
-            console.log('ServiceWorker registration successful with scope:', reg.scope);
+            reg.update().catch(() => {});
           })
           .catch((err) => {
             console.warn('ServiceWorker registration failed:', err);

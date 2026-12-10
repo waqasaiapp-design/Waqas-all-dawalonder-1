@@ -78,7 +78,9 @@ export interface SavedDownloadItem {
   fileSize: number;
   filename: string;
   originalUrl: string;
+  downloadUrl?: string;
   createdAt: number;
+  savedToGallery?: boolean;
 }
 
 export interface ActiveDownloadTask {
@@ -97,6 +99,7 @@ export interface ActiveDownloadTask {
   loadedBytes: number;
   totalBytes: number;
   progress: number; // 0..100 or -1 when total size unknown
+  speedBps?: number;
   error?: string;
 }
 

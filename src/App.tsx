@@ -12,9 +12,12 @@ import {
 } from './types.ts';
 import {
   clearAllDownloadsFromDb,
+  deleteCachedBlob,
   deleteDownloadFromDb,
+  exportBlobToDevice,
   getAllDownloadsFromDb,
   saveDownloadToDb,
+  setCachedBlob,
 } from './utils/downloadsDb.ts';
 import { Navbar } from './components/Navbar.tsx';
 import { HeroInput } from './components/HeroInput.tsx';
@@ -38,6 +41,7 @@ import {
 
 const STORAGE_KEY_HISTORY = 'tt_pro_download_history_v1';
 const STORAGE_KEY_THEME = 'tt_pro_theme_preference';
+const STORAGE_KEY_AUTO_SAVE_GALLERY = 'waqas_dl_auto_save_gallery';
 
 function detectClientPlatform(inputUrl: string): PlatformType | null {
   const lower = inputUrl.toLowerCase();
@@ -65,8 +69,22 @@ export default function App() {
   const [savedDownloads, setSavedDownloads] = useState<SavedDownloadItem[]>([]);
   const [activeTasks, setActiveTasks] = useState<ActiveDownloadTask[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [recentCompletedId, setRecentCompletedId] = useState<string | null>(null);
+  const [autoSaveToGallery, setAutoSaveToGallery] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_AUTO_SAVE_GALLERY);
+      return raw === null ? true : raw === 'true';
+    } catch {
+      return true;
+    }
+  });
 
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const autoSaveToGalleryRef = useRef<boolean>(autoSaveToGallery);
+
+  useEffect(() => {
+    autoSaveToGalleryRef.current = autoSaveToGallery;
+  }, [autoSaveToGallery]);
 
   useEffect(() => {
     const savedTheme = (localStorage.getItem(STORAGE_KEY_THEME) as ThemeMode) || 'dark';
@@ -111,6 +129,23 @@ export default function App() {
     } else {
       document.documentElement.classList.remove('dark');
     }
+  };
+
+  const handleToggleAutoSaveGallery = () => {
+    const next = !autoSaveToGallery;
+    setAutoSaveToGallery(next);
+    autoSaveToGalleryRef.current = next;
+    try {
+      localStorage.setItem(STORAGE_KEY_AUTO_SAVE_GALLERY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+    addToast(
+      next
+        ? 'Auto-Save to Gallery ON: Videos automatically save to Phone Gallery at 100%.'
+        : 'Auto-Save to Gallery OFF: Videos stay inside My Downloads until you tap Save to Phone.',
+      'info'
+    );
   };
 
   const addToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
@@ -350,7 +385,7 @@ export default function App() {
           );
 
           await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(resolve, 1400);
+            const timer = setTimeout(resolve, 400);
             controller.signal.addEventListener(
               'abort',
               () => {
@@ -363,116 +398,140 @@ export default function App() {
         }
       }
 
-      // Step 2: Stream download inside app (using 4MB Range chunks for large videos/dramas/movies to bypass proxy size/time caps)
-      const CHUNK_SIZE = 4 * 1024 * 1024;
+      // Step 2: Multi-connection Turbo Download (up to 6 parallel Range workers for super-fast songs, dramas & movies)
+      const MIN_PARALLEL_BYTES = 1 * 1024 * 1024;
       let blob: Blob;
       let mimeType = fallbackMime;
 
-      if (supportsRanges && knownTotalBytes > CHUNK_SIZE) {
+      if (supportsRanges && knownTotalBytes > MIN_PARALLEL_BYTES) {
+        const chunkSize =
+          knownTotalBytes >= 40 * 1024 * 1024
+            ? 4 * 1024 * 1024
+            : knownTotalBytes >= 12 * 1024 * 1024
+            ? 2 * 1024 * 1024
+            : 1 * 1024 * 1024;
+        const numChunks = Math.ceil(knownTotalBytes / chunkSize);
+        const orderedBlobs: BlobPart[] = new Array(numChunks);
+        const chunkBytes: number[] = new Array(numChunks).fill(0);
+
         setActiveTasks((prev) =>
           prev.map((t) =>
             t.id === taskId
-              ? { ...t, status: 'downloading', totalBytes: knownTotalBytes, progress: 0 }
+              ? { ...t, status: 'downloading', totalBytes: knownTotalBytes, progress: 0, speedBps: 0 }
               : t
           )
         );
 
-        const chunks: BlobPart[] = [];
-        let offset = 0;
         let lastUiUpdate = 0;
+        let speedSampleBytes = 0;
+        let speedSampleTime = Date.now();
+        let currentSpeedBps = 0;
 
-        while (offset < knownTotalBytes) {
-          if (controller.signal.aborted) {
-            throw new DOMException('Aborted', 'AbortError');
+        const updateProgressUi = (force = false) => {
+          const now = Date.now();
+          if (!force && now - lastUiUpdate < 120) return;
+          lastUiUpdate = now;
+          const totalLoaded = chunkBytes.reduce((sum, n) => sum + n, 0);
+          const dt = (now - speedSampleTime) / 1000;
+          if (dt >= 0.5) {
+            const instantSpeed = (totalLoaded - speedSampleBytes) / dt;
+            currentSpeedBps =
+              currentSpeedBps > 0
+                ? Math.round(currentSpeedBps * 0.4 + instantSpeed * 0.6)
+                : Math.round(instantSpeed);
+            speedSampleBytes = totalLoaded;
+            speedSampleTime = now;
           }
-          const end = Math.min(offset + CHUNK_SIZE - 1, knownTotalBytes - 1);
+          const pct = Math.min(99, Math.round((totalLoaded / knownTotalBytes) * 100));
+          setActiveTasks((prev) =>
+            prev.map((t) =>
+              t.id === taskId
+                ? { ...t, loadedBytes: totalLoaded, progress: pct, speedBps: currentSpeedBps }
+                : t
+            )
+          );
+        };
 
-          let chunkRes: Response | null = null;
-          let lastChunkErr: Error | null = null;
+        const downloadChunk = async (idx: number): Promise<'206' | '200'> => {
+          const start = idx * chunkSize;
+          const end = Math.min(start + chunkSize - 1, knownTotalBytes - 1);
+
+          let res: Response | null = null;
+          let lastErr: Error | null = null;
           for (let retry = 0; retry < 3; retry++) {
             try {
               const r = await fetch(effectiveDownloadUrl, {
-                headers: { Range: `bytes=${offset}-${end}` },
+                headers: { Range: `bytes=${start}-${end}` },
                 signal: controller.signal,
               });
               if (r.ok || r.status === 206) {
-                chunkRes = r;
+                res = r;
                 break;
               }
-              lastChunkErr = new Error(await readErrorMessage(r));
+              lastErr = new Error(await readErrorMessage(r));
             } catch (e: any) {
               if (e?.name === 'AbortError') throw e;
-              lastChunkErr = e;
+              lastErr = e;
             }
-            await new Promise((res) => setTimeout(res, 1000 * (retry + 1)));
+            await new Promise((r) => setTimeout(r, 600 * (retry + 1)));
           }
 
-          if (!chunkRes) {
-            throw lastChunkErr || new Error('Chunk download failed. Please retry.');
+          if (!res) {
+            throw lastErr || new Error('Chunk download failed. Please retry.');
           }
 
-          if (offset === 0) {
-            mimeType = chunkRes.headers.get('content-type') || fallbackMime;
+          if (idx === 0) {
+            mimeType = res.headers.get('content-type') || fallbackMime;
           }
 
-          // If upstream ignored Range and sent full 200 stream, consume the single stream cleanly
-          if (offset === 0 && chunkRes.status === 200) {
-            if (chunkRes.body) {
-              const reader = chunkRes.body.getReader();
-              let loaded = 0;
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value) {
-                  chunks.push(value);
-                  loaded += value.byteLength;
-                  const now = Date.now();
-                  if (now - lastUiUpdate > 120) {
-                    lastUiUpdate = now;
-                    const pct = Math.min(99, Math.round((loaded / knownTotalBytes) * 100));
-                    setActiveTasks((prev) =>
-                      prev.map((t) =>
-                        t.id === taskId ? { ...t, loadedBytes: loaded, progress: pct } : t
-                      )
-                    );
-                  }
-                }
-              }
-            } else {
-              chunks.push(await chunkRes.blob());
-            }
-            break;
-          }
-
-          if (chunkRes.body) {
-            const reader = chunkRes.body.getReader();
+          const isFull200 = idx === 0 && res.status === 200;
+          if (res.body) {
+            const reader = res.body.getReader();
+            const subParts: BlobPart[] = [];
             while (true) {
               const { done, value } = await reader.read();
               if (done) break;
               if (value) {
-                chunks.push(value);
-                offset += value.byteLength;
-                const now = Date.now();
-                if (now - lastUiUpdate > 120) {
-                  lastUiUpdate = now;
-                  const pct = Math.min(99, Math.round((offset / knownTotalBytes) * 100));
-                  setActiveTasks((prev) =>
-                    prev.map((t) =>
-                      t.id === taskId ? { ...t, loadedBytes: offset, progress: pct } : t
-                    )
-                  );
-                }
+                subParts.push(value);
+                chunkBytes[idx] += value.byteLength;
+                updateProgressUi(false);
               }
             }
+            orderedBlobs[idx] = new Blob(subParts);
+            subParts.length = 0;
           } else {
-            const buf = await chunkRes.arrayBuffer();
-            chunks.push(buf);
-            offset += buf.byteLength;
+            const buf = await res.arrayBuffer();
+            orderedBlobs[idx] = buf;
+            chunkBytes[idx] = buf.byteLength;
+            updateProgressUi(true);
           }
-        }
 
-        blob = new Blob(chunks, { type: mimeType });
-        chunks.length = 0;
+          return isFull200 ? '200' : '206';
+        };
+
+        // Fetch chunk 0 first to confirm 206 partial support & mimeType
+        const firstStatus = await downloadChunk(0);
+        if (firstStatus === '200') {
+          blob = new Blob([orderedBlobs[0]], { type: mimeType });
+          orderedBlobs.length = 0;
+        } else {
+          let nextIdx = 1;
+          const CONCURRENCY = Math.min(6, Math.max(1, numChunks - 1));
+          const worker = async () => {
+            while (true) {
+              if (controller.signal.aborted) {
+                throw new DOMException('Aborted', 'AbortError');
+              }
+              const idx = nextIdx++;
+              if (idx >= numChunks) return;
+              await downloadChunk(idx);
+            }
+          };
+          await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+          updateProgressUi(true);
+          blob = new Blob(orderedBlobs, { type: mimeType });
+          orderedBlobs.length = 0;
+        }
       } else {
         const response = await fetch(effectiveDownloadUrl, {
           signal: controller.signal,
@@ -495,6 +554,7 @@ export default function App() {
                   status: 'downloading',
                   totalBytes,
                   progress: totalBytes > 0 ? 0 : -1,
+                  speedBps: 0,
                 }
               : t
           )
@@ -505,6 +565,9 @@ export default function App() {
           const chunks: BlobPart[] = [];
           let loaded = 0;
           let lastUiUpdate = 0;
+          let speedSampleBytes = 0;
+          let speedSampleTime = Date.now();
+          let currentSpeedBps = 0;
 
           while (true) {
             const { done, value } = await reader.read();
@@ -515,10 +578,22 @@ export default function App() {
               const now = Date.now();
               if (now - lastUiUpdate > 120) {
                 lastUiUpdate = now;
+                const dt = (now - speedSampleTime) / 1000;
+                if (dt >= 0.5) {
+                  const instant = (loaded - speedSampleBytes) / dt;
+                  currentSpeedBps =
+                    currentSpeedBps > 0
+                      ? Math.round(currentSpeedBps * 0.4 + instant * 0.6)
+                      : Math.round(instant);
+                  speedSampleBytes = loaded;
+                  speedSampleTime = now;
+                }
                 const pct = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1;
                 setActiveTasks((prev) =>
                   prev.map((t) =>
-                    t.id === taskId ? { ...t, loadedBytes: loaded, progress: pct } : t
+                    t.id === taskId
+                      ? { ...t, loadedBytes: loaded, progress: pct, speedBps: currentSpeedBps }
+                      : t
                   )
                 );
               }
@@ -530,6 +605,24 @@ export default function App() {
           blob = await response.blob();
         }
       }
+
+      // Show 100% completion inside the app before moving into saved library & auto-saving to Gallery
+      setActiveTasks((prev) =>
+        prev.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                status: 'downloading',
+                loadedBytes: blob.size,
+                totalBytes: blob.size,
+                progress: 100,
+              }
+            : t
+        )
+      );
+      await new Promise((r) => setTimeout(r, 350));
+
+      const shouldAutoExport = autoSaveToGalleryRef.current;
 
       const savedItem: SavedDownloadItem = {
         id: taskId,
@@ -545,32 +638,40 @@ export default function App() {
         fileSize: blob.size,
         filename: params.filename,
         originalUrl: params.originalUrl,
+        downloadUrl: params.downloadUrl,
         createdAt: Date.now(),
+        savedToGallery: shouldAutoExport,
       };
 
       try {
         await saveDownloadToDb(savedItem, blob);
+        setCachedBlob(savedItem.id, blob);
+        let exportedToGallery = false;
+        if (shouldAutoExport) {
+          exportedToGallery = exportBlobToDevice(blob, params.filename);
+          if (!exportedToGallery) {
+            savedItem.savedToGallery = false;
+          }
+        }
         setSavedDownloads((prev) => [
           savedItem,
           ...prev.filter(
             (item) => !(item.videoId === savedItem.videoId && item.formatLabel === savedItem.formatLabel)
           ),
         ]);
+        setRecentCompletedId(savedItem.id);
         setActiveTasks((prev) => prev.filter((t) => t.id !== taskId));
-        addToast(`Saved inside app: ${params.filename}`, 'success');
+        if (shouldAutoExport && exportedToGallery) {
+          addToast(`100% Complete! Saved in App & Phone Gallery: ${params.filename}`, 'success');
+        } else {
+          addToast(`100% Complete! Saved inside app: ${params.filename}`, 'success');
+        }
       } catch (storageErr: any) {
         // If giant movie/drama exceeds browser IndexedDB quota, export local in-memory blob to device storage cleanly
-        const objectUrl = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = objectUrl;
-        link.download = params.filename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        setTimeout(() => URL.revokeObjectURL(objectUrl), 3000);
+        exportBlobToDevice(blob, params.filename);
         setActiveTasks((prev) => prev.filter((t) => t.id !== taskId));
         addToast(
-          `Downloaded! File too large for in-app storage, saved directly to Phone Files: ${params.filename}`,
+          `100% Complete! Saved directly to Phone Gallery / Files: ${params.filename}`,
           'success'
         );
         console.warn('IndexedDB quota fallback:', storageErr);
@@ -651,6 +752,7 @@ export default function App() {
   const handleDeleteSavedDownload = async (id: string) => {
     try {
       await deleteDownloadFromDb(id);
+      deleteCachedBlob(id);
       setSavedDownloads((prev) => prev.filter((item) => item.id !== id));
       addToast('Removed from in-app downloads.', 'info');
     } catch {
@@ -878,6 +980,10 @@ export default function App() {
           <DownloadsPage
             savedItems={savedDownloads}
             activeTasks={activeTasks}
+            autoSaveToGallery={autoSaveToGallery}
+            recentCompletedId={recentCompletedId}
+            onDismissRecentCompleted={() => setRecentCompletedId(null)}
+            onToggleAutoSaveGallery={handleToggleAutoSaveGallery}
             onCancelTask={handleCancelTask}
             onDismissTask={handleDismissTask}
             onDeleteSaved={handleDeleteSavedDownload}
